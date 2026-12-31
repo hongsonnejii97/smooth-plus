@@ -208,8 +208,8 @@ struct Live {
     sprite: Sprite,
     pic: Option<(ContainerVisual, Layer)>,
     dot: Option<Frame>,
-    /// Notification dots share the icon holder; ordinary status dots stay on the page.
-    dot_parent: Option<ContainerVisual>,
+    /// Notification badges share the icon holder; ordinary sprites stay on the page.
+    parent: Option<ContainerVisual>,
 }
 
 /// What can happen to a picture.
@@ -454,8 +454,10 @@ impl Page {
             let r = px(s.r, k);
             let was = old.remove(&s.key);
             let fresh = was.is_none();
-            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, dot: None, dot_parent: None });
+            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, dot: None, parent: None });
             let q = r.h / 2.0;
+            let owner = s.key.strip_prefix("notice:").and_then(|key| self.sprites.get(key));
+            let attached = owner.and_then(|owner| owner.pic.as_ref().map(|pic| (owner, pic)));
             match &s.draw {
                 Drawn::Dot(col) => {
                     if live.dot.is_none() {
@@ -468,11 +470,9 @@ impl Page {
                         live.dot = Some(f);
                     }
                     let d = live.dot.as_ref().unwrap();
-                    let owner = s.key.strip_prefix("notice:").and_then(|key| self.sprites.get(key));
-                    let attached = owner.and_then(|owner| owner.pic.as_ref().map(|pic| (owner, pic)));
                     let local = if let Some((owner, (holder, picture))) = attached {
-                        if live.dot_parent.as_ref() != Some(holder) {
-                            let parent = live.dot_parent.as_ref().unwrap_or(&self.above);
+                        if live.parent.as_ref() != Some(holder) {
+                            let parent = live.parent.as_ref().unwrap_or(&self.above);
                             parent.Children()?.Remove(&d.visual)?;
                             holder.Children()?.InsertAtTop(&d.visual)?;
                             // The holder supplies magnification and dragging. Mirror the inner
@@ -482,12 +482,12 @@ impl Page {
                                 expression.SetReferenceParameter(h!("icon"), &picture.visual)?;
                                 d.visual.StartAnimation(property, &expression)?;
                             }
-                            live.dot_parent = Some(holder.clone());
+                            live.parent = Some(holder.clone());
                         }
                         let icon = px(owner.sprite.r, k);
                         r.offset(-icon.x, -icon.y)
                     } else {
-                        if let Some(parent) = live.dot_parent.take() {
+                        if let Some(parent) = live.parent.take() {
                             parent.Children()?.Remove(&d.visual)?;
                             kids.InsertAtTop(&d.visual)?;
                             for property in [h!("Scale"), h!("Offset"), h!("CenterPoint")] {
@@ -505,40 +505,85 @@ impl Page {
                     d.go(local, q, cx.motion.follow().filter(|_| attached.is_none()), cx.motion.content_in())?;
                 }
                 _ => {
-                    let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w;
-                    if live.pic.is_none() {
+                    let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w || live.sprite.r.h != s.r.h;
+                    let created = live.pic.is_none();
+                    if created {
                         let (holder, l) = (cx.gfx.compositor.CreateContainerVisual()?, cx.gfx.layer()?);
                         holder.Children()?.InsertAtTop(&l.visual)?;
-                        kids.InsertAtTop(&holder)?;
+                        if let Some((_, (icon_holder, _))) = attached {
+                            icon_holder.Children()?.InsertAtTop(&holder)?;
+                        } else {
+                            kids.InsertAtTop(&holder)?;
+                        }
                         live.pic = Some((holder, l));
                     }
                     let (holder, l) = live.pic.as_ref().unwrap();
+                    let local = if let Some((owner, (icon_holder, picture))) = attached {
+                        if live.parent.as_ref() != Some(icon_holder) {
+                            if !created {
+                                let parent = live.parent.as_ref().unwrap_or(&self.above);
+                                parent.Children()?.Remove(holder)?;
+                                icon_holder.Children()?.InsertAtTop(holder)?;
+                            }
+                            // The icon holder supplies magnification and dragging. Mirror the inner
+                            // picture's press/hop/reveal transform without scaling the badge twice.
+                            for property in [h!("Scale"), h!("Offset"), h!("CenterPoint")] {
+                                let expression = cx.gfx.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("icon.{property}")))?;
+                                expression.SetReferenceParameter(h!("icon"), &picture.visual)?;
+                                holder.StartAnimation(property, &expression)?;
+                            }
+                            live.parent = Some(icon_holder.clone());
+                        }
+                        let icon = px(owner.sprite.r, k);
+                        Some((icon, r.offset(-icon.x, -icon.y)))
+                    } else {
+                        if let Some(parent) = live.parent.take() {
+                            parent.Children()?.Remove(holder)?;
+                            kids.InsertAtTop(holder)?;
+                            for property in [h!("Scale"), h!("Offset"), h!("CenterPoint")] {
+                                holder.StopAnimation(property)?;
+                            }
+                            holder.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+                            holder.SetOffset(Vector3::default())?;
+                            holder.SetCenterPoint(Vector3::default())?;
+                            l.visual.SetOffset(Vector3::default())?;
+                        }
+                        None
+                    };
                     if fresh || changed || l.stale() {
                         // Twice the pixels where the picture may grow.
-                        let more = if s.magnify { 2.0 } else { 1.0 };
+                        let more = if s.magnify || local.is_some() { 2.0 } else { 1.0 };
                         l.paint(s.r.w, s.r.h, k * more, |p| {
                             let a = p.area();
                             draw_sprite(p, pal, &s.draw, a)
                         })?;
                         l.stretch()?;
                         l.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
-                        holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
-                    }
-                    if fresh {
-                        // It stands on the edge of the screen; the mark turns around its middle.
-                        let (gx, gy) = if matches!(s.draw, Drawn::Mark | Drawn::Chevron(_)) { (r.w / 2.0, r.h / 2.0) } else { self.ground(cx, r) };
-                        l.visual.SetCenterPoint(Vector3 { X: gx, Y: gy, Z: 0.0 })?;
-                    }
-                    if fresh && s.magnify {
-                        let (gx, gy) = self.ground(cx, r);
-                        holder.SetCenterPoint(Vector3 { X: gx, Y: gy, Z: 0.0 })?;
-                        if cx.st.zoom_on() && !cx.motion.reduced {
-                            let b = &cx.st.cfg.bar.buttons;
-                            cx.lens.attach(&holder.cast()?, b.reach as f32 * k, 1.0 + b.zoom as f32 / 100.0, cx.st.edge(cx.ctx.monitor).vertical())?;
+                        if local.is_none() {
+                            holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
                         }
                     }
-                    if self.held.as_deref() != Some(&s.key) {
-                        glide(holder, r.x, r.y, cx.motion.follow().filter(|_| !fresh))?;
+                    if let Some((icon, at)) = local {
+                        holder.SetSize(Vector2 { X: icon.w, Y: icon.h })?;
+                        l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
+                        l.visual.SetOffset(Vector3 { X: at.x, Y: at.y, Z: 0.0 })?;
+                    } else {
+                        if fresh {
+                            // It stands on the edge of the screen; the mark turns around its middle.
+                            let (gx, gy) = if matches!(s.draw, Drawn::Mark | Drawn::Chevron(_) | Drawn::Notice(_)) { (r.w / 2.0, r.h / 2.0) } else { self.ground(cx, r) };
+                            l.visual.SetCenterPoint(Vector3 { X: gx, Y: gy, Z: 0.0 })?;
+                        }
+                        if fresh && s.magnify {
+                            let (gx, gy) = self.ground(cx, r);
+                            holder.SetCenterPoint(Vector3 { X: gx, Y: gy, Z: 0.0 })?;
+                            if cx.st.zoom_on() && !cx.motion.reduced {
+                                let b = &cx.st.cfg.bar.buttons;
+                                cx.lens.attach(&holder.cast()?, b.reach as f32 * k, 1.0 + b.zoom as f32 / 100.0, cx.st.edge(cx.ctx.monitor).vertical())?;
+                            }
+                        }
+                        if self.held.as_deref() != Some(&s.key) {
+                            glide(holder, r.x, r.y, cx.motion.follow().filter(|_| !fresh))?;
+                        }
                     }
                     if fresh && !first {
                         fade(holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
@@ -560,7 +605,7 @@ impl Page {
                 _ => continue,
             };
             fade(&v, None, 0.0, out, Duration::ZERO)?;
-            self.gone.push((l.dot_parent.unwrap_or_else(|| self.above.clone()), v, Instant::now() + out));
+            self.gone.push((l.parent.unwrap_or_else(|| self.above.clone()), v, Instant::now() + out));
         }
         self.out.sprites = list;
         Ok(())

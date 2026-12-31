@@ -1037,7 +1037,7 @@ impl App {
         if self.st.active != h {
             self.screen_time();
             self.st.active = h;
-            self.st.acknowledge_zalo_notes();
+            self.st.acknowledge_active_notes();
             self.refresh_keyboard(false);
             self.st.attention.remove(&h);
             self.dirty |= topic::APPS;
@@ -1656,6 +1656,11 @@ impl App {
             }
         }
         self.reproject();
+        let seen_before = self.st.seen_notes.len();
+        self.st.acknowledge_active_notes();
+        if self.st.seen_notes.len() != seen_before {
+            self.dirty |= topic::APPS;
+        }
         self.activated();
         if let Some(p) = &self.passing {
             if let Some(h) = self.st.wins.iter().find(|w| !w.minimized && !p.known.contains(&w.hwnd)).map(|w| w.hwnd) {
@@ -2375,11 +2380,19 @@ impl App {
     fn notes(&mut self, e: notify::Event) {
         match e {
             notify::Event::Denied => self.st.notes_denied = true,
+            notify::Event::Badges(badges) => {
+                self.st.notes_denied = false;
+                if self.st.app_badges != badges {
+                    self.st.app_badges = badges;
+                    self.dirty |= topic::APPS;
+                }
+                return;
+            }
             notify::Event::All(v, new) => {
                 self.st.notes_denied = false;
                 let snapshot = self.st.with_balloon_notes(v);
                 self.st.notes = visible_notes(snapshot, &mut self.dismissed_notes);
-                self.st.acknowledge_zalo_notes();
+                self.st.acknowledge_active_notes();
                 // Existing Windows notifications also affect pinned icons, including Zalo without
                 // an enumerated window. Repaint Apps even when there are no newly arrived IDs.
                 self.dirty |= topic::APPS;

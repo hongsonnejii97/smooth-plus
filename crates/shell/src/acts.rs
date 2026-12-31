@@ -437,8 +437,9 @@ impl App {
                 let _ = self.to.notes.send(notify::Cmd::Clear);
                 self.st.notes.clear();
                 self.st.balloon_notes.clear();
+                self.st.seen_notes.clear();
                 self.st.toast = None;
-                self.dirty |= topic::NOTES;
+                self.dirty |= topic::NOTES | topic::APPS;
             }
             Act::CopyCode => {
                 if let Some(c) = self.st.code.clone() {
@@ -838,6 +839,7 @@ impl App {
                 let _ = self.to.notes.send(notify::Cmd::Remove(id));
             }
             self.st.notes.retain(|n| n.id != id);
+            self.st.seen_notes.remove(&id);
         }
         if self.st.toast.as_ref().is_some_and(|t| t.note.id == id) {
             if let Some(Toast { to: To::Timer(_), .. }) = self.st.toast.take() {

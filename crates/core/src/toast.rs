@@ -47,6 +47,31 @@ pub struct Face {
     pub round: bool,
 }
 
+/// An app's taskbar badge value from Windows' notification store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeValue {
+    Count(u32),
+    Alert,
+}
+
+/// Reads `<badge value="5"/>` or an alert glyph such as `<badge value="newMessage"/>`.
+pub fn badge_value(xml: &str) -> Option<BadgeValue> {
+    let rest = &xml[xml.find("<badge")? + 6..];
+    let tag = &rest[..end_of_tag(rest)?];
+    if !tag.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let value = attr(tag, "value")?;
+    let value = value.trim();
+    if let Ok(n) = value.parse::<u32>() {
+        return (n > 0).then_some(BadgeValue::Count(n));
+    }
+    match value.to_ascii_lowercase().as_str() {
+        "alert" | "attention" | "newmessage" | "activity" | "alarm" => Some(BadgeValue::Alert),
+        _ => None,
+    }
+}
+
 /// The picture that stands in for the app's icon, if it is a file on this PC.
 pub fn face(xml: &str) -> Option<Face> {
     let mut rest = xml;
@@ -255,6 +280,17 @@ mod tests {
             "<image placement=\"appLogoOverride\" src=\"ą",
         ] {
             assert_eq!(face(x), None, "{x}");
+        }
+    }
+    #[test]
+    fn reads_badge_values() {
+        assert_eq!(badge_value(r#"<badge value="7"/>"#), Some(BadgeValue::Count(7)));
+        assert_eq!(badge_value(r#"<?xml version="1.0"?><badge version="1" value='125'/>"#), Some(BadgeValue::Count(125)));
+        assert_eq!(badge_value(r#"<badge value="newMessage"/>"#), Some(BadgeValue::Alert));
+        assert_eq!(badge_value(r#"<badge value="alert"/>"#), Some(BadgeValue::Alert));
+        assert_eq!(badge_value(r#"<badge value="attention"/>"#), Some(BadgeValue::Alert));
+        for x in ["", "<badge/>", r#"<badge value="0"/>"#, r#"<badge value="none"/>"#, r#"<badge value="available"/>"#, r#"<badge value="playing"/>"#, r#"<badges value="3"/>"#] {
+            assert_eq!(badge_value(x), None, "{x}");
         }
     }
 }

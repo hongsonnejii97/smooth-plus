@@ -1,12 +1,12 @@
 //! Notifications that other apps show.
 use crate::sqlite::Db;
 use crate::Post;
-use smooth_core::toast::{face, lines, link, Face};
+use smooth_core::toast::{badge_value, face, lines, link, BadgeValue, Face};
 use std::collections::HashSet;
 use std::ffi::CStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use windows::core::*;
 use windows::UI::Notifications::Management::*;
 use windows::UI::Notifications::*;
@@ -24,12 +24,19 @@ pub struct Note {
     /// Where a click leads, when the notification says so itself.
     pub link: Option<String>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppBadge {
+    pub aumid: String,
+    pub value: BadgeValue,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Windows does not let us read them.
     Denied,
     /// Everything there is, and which of it is new.
     All(Vec<Note>, Vec<u32>),
+    /// Active taskbar badges from Windows' notification store.
+    Badges(Vec<AppBadge>),
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd {
@@ -118,6 +125,48 @@ fn ask(n: &UserNotification) -> Result<Note> {
     })
 }
 
+type FileStamp = (Option<SystemTime>, u64);
+
+fn wpn_db_path() -> Option<PathBuf> {
+    Some(Path::new(&std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\Windows\Notifications\wpndatabase.db"))
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+/// Detect changes to `wpndatabase.db` (or its WAL) without opening SQLite on every idle poll.
+fn db_stamp(path: &Path) -> Option<(FileStamp, Option<FileStamp>)> {
+    let main = file_stamp(path)?;
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    Some((main, file_stamp(Path::new(&wal))))
+}
+
+fn read_badges(path: &Path) -> Option<Vec<AppBadge>> {
+    const BADGES: &CStr = c"SELECT h.PrimaryId, n.Payload, n.ExpiryTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Type = 'badge' ORDER BY n.ArrivalTime DESC";
+    let db = Db::open(path)?;
+    let rows = db.rows(BADGES, 0)?;
+    let now_ft = (crate::util::now() + 11_644_473_600).saturating_mul(10_000_000);
+    let mut seen = HashSet::new();
+    let mut out = vec![];
+    for row in rows {
+        let Ok([aumid, xml, expiry]) = <[String; 3]>::try_from(row) else { continue };
+        if aumid.is_empty() || !seen.insert(aumid.to_ascii_lowercase()) {
+            continue;
+        }
+        let expiry = expiry.parse::<i64>().unwrap_or(0);
+        if expiry > 0 && expiry <= now_ft {
+            continue;
+        }
+        if let Some(value) = badge_value(&xml) {
+            out.push(AppBadge { aumid, value });
+        }
+    }
+    Some(out)
+}
+
 pub fn start(post: Post<Event>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     crate::util::thread("notifications", move || {
@@ -127,6 +176,9 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             post(Event::Denied);
         }
         let mut last: Vec<Note> = vec![];
+        let mut last_badges: Vec<AppBadge> = vec![];
+        let mut last_stamp = None;
+        let mut badge_ticks = 0u8;
         // What there was at the last look, words or not.
         let (mut looked, mut late): (Vec<u32>, u32) = (vec![], 0);
         let mut seen: Option<HashSet<u32>> = None;
@@ -145,6 +197,22 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             }
             if !allowed(l.GetAccessStatus()) {
                 continue;
+            }
+            if let Some(path) = wpn_db_path() {
+                let stamp = db_stamp(&path);
+                let refresh = stamp != last_stamp || !last_badges.is_empty() && badge_ticks >= 10;
+                if refresh {
+                    last_stamp = stamp;
+                    badge_ticks = 0;
+                    if let Some(badges) = read_badges(&path) {
+                        if badges != last_badges {
+                            last_badges = badges.clone();
+                            post(Event::Badges(badges));
+                        }
+                    }
+                } else if !last_badges.is_empty() {
+                    badge_ticks = badge_ticks.saturating_add(1);
+                }
             }
             let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()) else { continue };
             let ids: Vec<u32> = (&list).into_iter().filter_map(|n| n.Id().ok()).collect();

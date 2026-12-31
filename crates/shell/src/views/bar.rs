@@ -738,10 +738,15 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         f.add(bar.app_slot(), |ui, r| {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
-            let alert = st.alert(t);
+            let raw_notice = st.task_notice_on(t, ctx.monitor);
+            let notice = if st.cfg.context.presentation { AppNotice::None } else { raw_notice };
+            let alert = raw_notice.is_some();
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"])) };
             let folder = t.id.strip_prefix("folder:");
             let s = ui.spot(r.center(r.w - 2.0, r.h - 4.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
+            if let Some(label) = notice.label() {
+                s.detail = label;
+            }
             s.tip = Some(name.clone());
             if let Some(folder) = folder {
                 s.alt = Act::Open(What::Menu(Menu::Folder(folder.into())));
@@ -759,7 +764,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let badge = info
                 .filter(|b| !st.cfg.context.presentation && cfg.badges && !b.badge.is_empty() && !(b.profile && b.badge != "?"))
                 .map(|b| b.badge.clone())
-                .or_else(|| (cfg.counts && t.windows.len() > 1).then(|| t.windows.len().min(99).to_string()));
+                .or_else(|| (notice == AppNotice::None && cfg.counts && t.windows.len() > 1).then(|| t.windows.len().min(99).to_string()));
             let draw = if let Some(folder) = folder {
                 let icons = st.folder_on(folder, ctx.monitor).iter().take(4).filter_map(|m| st.icon(&m.id)).collect();
                 Drawn::Folder(icons)
@@ -781,10 +786,10 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 }
             };
             ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
-            if alert && st.is_zalo_task(t) && !st.cfg.context.presentation {
-                let size = (icon.w * 0.30).clamp(6.0, 8.0);
-                let dot = rect(icon.right() - size * 0.72, icon.y - size * 0.28, size, size);
-                ui.out.sprites.push(Sprite { key: format!("notice:{}", t.id), r: dot, draw: Drawn::Dot(c.bad), magnify: false });
+            if notice.is_some() {
+                let label = notice.label();
+                let badge_rect = notice_rect(icon, label.as_deref());
+                ui.out.sprites.push(Sprite { key: format!("notice:{}", t.id), r: badge_rect, draw: Drawn::Notice(label), magnify: false });
             }
             if t.windows.is_empty() || cfg.indicator == Indicator::Off {
                 return;
@@ -829,9 +834,18 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     }
     if n < tasks.len() || ctx.extra != 0 {
         f.add(bar.app_slot(), |ui, r| {
-            let alert = tasks[n..].iter().any(|t| st.alert(t));
-            ui.p.icon(g::MORE, r, 16.0, if alert { c.warn } else { c.dim });
-            ui.spot(r.center(r.w - 2.0, r.h - 4.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
+            let notice = if st.cfg.context.presentation { AppNotice::None } else { tasks[n..].iter().fold(AppNotice::None, |acc, t| acc.combine(st.task_notice_on(t, ctx.monitor))) };
+            ui.p.icon(g::MORE, r, 16.0, if notice.is_some() { c.warn } else { c.dim });
+            if notice.is_some() {
+                let label = notice.label();
+                let mut badge_rect = notice_rect(r.center(icon, icon), label.as_deref());
+                badge_rect.y = badge_rect.y.max(0.0);
+                draw_sprite(ui.p, &c, &Drawn::Notice(label), badge_rect);
+            }
+            let s = ui.spot(r.center(r.w - 2.0, r.h - 4.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
+            if let Some(label) = notice.label() {
+                s.detail = label;
+            }
         });
     }
     f.gap(padding);

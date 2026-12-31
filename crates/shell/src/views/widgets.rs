@@ -650,9 +650,18 @@ fn overflow(ui: &mut Ui) {
                 s.drag = Some(id.clone());
                 ui.picture(&IconRef::App(id.clone()), icon);
             }
-            if let Some(t) = st.tasks.iter().find(|t| t.id == id && !t.windows.is_empty()) {
-                let col = if st.alert(t) { ui.c.warn } else { ui.c.accent };
-                ui.p.fill(rect(r.cx() - 3.0, r.y + 51.0, 6.0, 3.0), 1.5, col);
+            if let Some(t) = st.tasks_on(ui.ctx.monitor).into_iter().find(|t| t.id == id) {
+                let raw_notice = st.task_notice_on(&t, ui.ctx.monitor);
+                let notice = if st.cfg.context.presentation { AppNotice::None } else { raw_notice };
+                if notice.is_some() {
+                    let label = notice.label();
+                    let badge_rect = notice_rect(icon, label.as_deref());
+                    draw_sprite(ui.p, &ui.c, &Drawn::Notice(label), badge_rect);
+                }
+                if !t.windows.is_empty() {
+                    let col = if raw_notice.is_some() { ui.c.warn } else { ui.c.accent };
+                    ui.p.fill(rect(r.cx() - 3.0, r.y + 51.0, 6.0, 3.0), 1.5, col);
+                }
             }
         } else if let Act::Open(What::Widget(i)) = act {
             s.alt = crate::editor::Command::Widget(i).into();

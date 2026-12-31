@@ -20,6 +20,52 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Notification badge state shown on a taskbar app icon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppNotice {
+    #[default]
+    None,
+    /// Attention or alert without an exact unread count (e.g. flashing window or glyph badge).
+    Dot,
+    /// Exact unread or waiting count (> 0).
+    Count(usize),
+}
+impl AppNotice {
+    pub fn from_parts(count: usize, dot: bool) -> Self {
+        if count > 0 {
+            Self::Count(count)
+        } else if dot {
+            Self::Dot
+        } else {
+            Self::None
+        }
+    }
+    pub fn is_some(self) -> bool {
+        matches!(self, Self::Dot) || self.count() > 0
+    }
+    pub fn count(self) -> usize {
+        match self {
+            Self::Count(n) => n,
+            Self::None | Self::Dot => 0,
+        }
+    }
+    pub fn label(self) -> Option<String> {
+        match self {
+            Self::Count(n @ 1..=99) => Some(n.to_string()),
+            Self::Count(100..) => Some("99+".into()),
+            _ => None,
+        }
+    }
+    pub fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Count(a), Self::Count(b)) => Self::Count(a.saturating_add(b)),
+            (Self::Count(n), _) | (_, Self::Count(n)) if n > 0 => Self::Count(n),
+            (Self::Dot, _) | (_, Self::Dot) => Self::Dot,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Something that can be shown in a piece of glass.
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
@@ -516,6 +562,8 @@ pub struct State {
     pub top: Vec<os::stats::Process>,
 
     pub notes: Vec<os::notify::Note>,
+    /// Active taskbar badge values reported through Windows' notification store.
+    pub app_badges: Vec<os::notify::AppBadge>,
     /// Start pin being dragged and the candidate swap target; never written until drop.
     pub start_drag: Option<(String, Option<String>)>,
     /// Which Start folder is open, when one is.
@@ -532,8 +580,8 @@ pub struct State {
     pub balloon_notes: Vec<(os::notify::Note, os::tray::Icon)>,
     balloon_latest: HashMap<(isize, u32), u32>,
     next_balloon_id: u32,
-    /// Notifications acknowledged by opening Zalo, even if Windows keeps them in its history.
-    pub zalo_seen: HashSet<u32>,
+    /// Notifications acknowledged by focusing their app, even if Windows keeps them in its history.
+    pub seen_notes: HashSet<u32>,
     pub notes_denied: bool,
     pub toast: Option<Toast>,
     /// The threads of T3 Code, once they are known.
@@ -659,6 +707,7 @@ impl State {
             traffic: Default::default(),
             top: vec![],
             notes: vec![],
+            app_badges: vec![],
             start_drag: None,
             open_folder: None,
             start_rename: None,
@@ -668,7 +717,7 @@ impl State {
             balloon_notes: vec![],
             balloon_latest: HashMap::new(),
             next_balloon_id: u32::MAX,
-            zalo_seen: HashSet::new(),
+            seen_notes: HashSet::new(),
             notes_denied: false,
             toast: None,
             code: None,
@@ -807,7 +856,9 @@ impl State {
     }
     /// The app behind a notification. Some programs send theirs under a name of their own.
     pub fn sender(&self, n: &os::notify::Note) -> String {
-        let (id, name) = (&n.aumid, &n.app);
+        self.sender_id(&n.aumid, &n.app)
+    }
+    fn sender_id(&self, id: &str, name: &str) -> String {
         if !id.is_empty() {
             let mut matches = self.wins.iter().filter(|w| w.aumid.eq_ignore_ascii_case(id)).filter_map(|w| self.owner.get(&w.hwnd));
             if let Some(first) = matches.next() {
@@ -817,8 +868,8 @@ impl State {
             }
         }
         let under = |a: &str| id.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
-        let app = self.apps.iter().find(|a| a.id == *id).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
-        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).clone()
+        let app = self.apps.iter().find(|a| a.id.eq_ignore_ascii_case(id)).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
+        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name.eq_ignore_ascii_case(name))).map_or(id, |a| a.id.as_str()).to_owned()
     }
     pub fn button_key<'a>(&'a self, id: &'a str) -> &'a str {
         self.groups.buttons.get(id).map_or(id, |b| &b.key)
@@ -1018,21 +1069,143 @@ impl State {
             waiting
         }
     }
+    fn is_muted(&self, aumid: &str) -> bool {
+        !aumid.is_empty() && self.cfg.alerts.muted.iter().any(|m| m.eq_ignore_ascii_case(aumid))
+    }
+    fn identity_exe<'a>(&'a self, id: &'a str) -> Option<&'a str> {
+        if id.is_empty() {
+            return None;
+        }
+        if let Some(app) = self.apps.iter().find(|a| a.id.eq_ignore_ascii_case(id) && !a.target.is_empty()) {
+            return Some(&app.target);
+        }
+        std::path::Path::new(id).extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")).then_some(id)
+    }
+    fn identity_matches_task(&self, aumid: &str, app_name: &str, sender: &str, t: &Task) -> bool {
+        if t.id.starts_with("folder:") {
+            return false;
+        }
+        if !sender.is_empty() && t.id.eq_ignore_ascii_case(sender) || !aumid.is_empty() && t.id.eq_ignore_ascii_case(aumid) {
+            return true;
+        }
+        if t.id.starts_with("window:") {
+            return false;
+        }
+        let button = self.groups.buttons.get(&t.id);
+        let matches_ref = |r: &str| !r.is_empty() && (!sender.is_empty() && r.eq_ignore_ascii_case(sender) || !aumid.is_empty() && r.eq_ignore_ascii_case(aumid));
+        if let Some(b) = button.filter(|b| b.profile) {
+            return b.pins.iter().any(|p| matches_ref(p))
+                || !aumid.is_empty() && t.windows.iter().any(|h| self.wins.iter().find(|w| w.hwnd == *h).is_some_and(|w| w.aumid.eq_ignore_ascii_case(aumid)));
+        }
+        if let Some(b) = button {
+            if matches_ref(&b.key) || matches_ref(&b.icon) || b.launch.as_deref().is_some_and(matches_ref) || b.pins.iter().any(|p| matches_ref(p)) {
+                return true;
+            }
+        }
+        let note_exe = self.identity_exe(sender).or_else(|| self.identity_exe(aumid));
+        let win_matches = |w: &os::wins::Win| {
+            !aumid.is_empty() && (w.aumid.eq_ignore_ascii_case(aumid) || w.exe.eq_ignore_ascii_case(aumid)) || note_exe.is_some_and(|exe| !w.exe.is_empty() && w.exe.eq_ignore_ascii_case(exe))
+        };
+        if t.windows.iter().any(|h| self.wins.iter().find(|w| w.hwnd == *h).is_some_and(win_matches)) {
+            return true;
+        }
+        if let Some(note_exe) = note_exe {
+            if self.identity_exe(&t.id).is_some_and(|exe| exe.eq_ignore_ascii_case(note_exe))
+                || button.and_then(|b| b.launch.as_deref()).and_then(|l| self.identity_exe(l)).is_some_and(|exe| exe.eq_ignore_ascii_case(note_exe))
+            {
+                return true;
+            }
+        }
+        !app_name.is_empty() && self.apps.iter().find(|a| a.id.eq_ignore_ascii_case(&t.id)).is_some_and(|a| a.name.eq_ignore_ascii_case(app_name))
+    }
+    pub fn note_matches_task(&self, n: &os::notify::Note, t: &Task) -> bool {
+        if self.is_zalo_task(t) && self.is_zalo_note(n) {
+            return true;
+        }
+        let sender = self.sender(n);
+        self.identity_matches_task(&n.aumid, &n.app, &sender, t)
+    }
+    fn badge_matches_task(&self, b: &os::notify::AppBadge, t: &Task) -> bool {
+        if self.is_zalo_task(t) && self.is_zalo_name(&b.aumid) {
+            return true;
+        }
+        let sender = self.sender_id(&b.aumid, "");
+        self.identity_matches_task(&b.aumid, "", &sender, t)
+    }
+    fn task_active(&self, t: &Task) -> bool {
+        t.windows.contains(&self.active) || self.is_zalo_task(t) && self.zalo_active()
+    }
+    /// Unread notifications, Windows badges, waiting agents, or window-flash attention for one task.
+    pub fn task_notice(&self, t: &Task) -> AppNotice {
+        let mut count = 0usize;
+        let mut dot = t.windows.iter().any(|w| self.attention.contains(w));
+        if !self.task_active(t) {
+            count = self.notes.iter().filter(|n| !self.seen_notes.contains(&n.id) && !self.is_muted(&n.aumid) && self.note_matches_task(n, t)).count();
+        }
+        let mut badge_count = 0usize;
+        for b in &self.app_badges {
+            if self.is_muted(&b.aumid) || !self.badge_matches_task(b, t) {
+                continue;
+            }
+            match b.value {
+                smooth_core::toast::BadgeValue::Count(n) => badge_count = badge_count.max(n as usize),
+                smooth_core::toast::BadgeValue::Alert => dot = true,
+            }
+        }
+        count = count.max(badge_count);
+        if !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) {
+            count = count.saturating_add(self.agents.iter().flatten().filter(|a| a.phase.waits()).count());
+        }
+        AppNotice::from_parts(count, dot)
+    }
+    /// Same as `task_notice`, expanding icon folders across their members on `monitor`.
+    pub fn task_notice_on(&self, t: &Task, monitor: isize) -> AppNotice {
+        let Some(folder) = t.id.strip_prefix("folder:") else {
+            return self.task_notice(t);
+        };
+        let mut notice = AppNotice::from_parts(0, t.windows.iter().any(|w| self.attention.contains(w)));
+        for member in self.folder_on(folder, monitor) {
+            notice = notice.combine(self.task_notice(&member));
+        }
+        notice
+    }
     /// Does a program want the user?
+    #[cfg(test)]
     pub fn alert(&self, t: &Task) -> bool {
-        t.windows.iter().any(|w| self.attention.contains(w))
-            || self.is_zalo_task(t) && self.zalo_has_notification()
-            || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
+        self.task_notice(t).is_some()
     }
     fn zalo_active(&self) -> bool {
         self.wins.iter().any(|w| w.hwnd == self.active && self.is_zalo_window(w))
     }
-    pub fn acknowledge_zalo_notes(&mut self) {
-        self.zalo_seen.retain(|id| self.notes.iter().any(|n| n.id == *id));
-        if self.zalo_active() {
-            let ids: Vec<_> = self.notes.iter().filter(|n| self.is_zalo_note(n)).map(|n| n.id).collect();
-            self.zalo_seen.extend(ids);
+    fn note_matches_active(&self, n: &os::notify::Note) -> bool {
+        if self.active == 0 {
+            return false;
         }
+        let Some(win) = self.wins.iter().find(|w| w.hwnd == self.active) else {
+            return false;
+        };
+        if self.is_zalo_window(win) && self.is_zalo_note(n) {
+            return true;
+        }
+        if let Some(owner) = self.owner.get(&self.active) {
+            if let Some(task) = self.tasks.iter().find(|t| t.id == *owner) {
+                return self.note_matches_task(n, task);
+            }
+            let sender = self.sender(n);
+            if owner.eq_ignore_ascii_case(&sender) || !n.aumid.is_empty() && owner.eq_ignore_ascii_case(&n.aumid) {
+                return true;
+            }
+        }
+        if !n.aumid.is_empty() && (win.aumid.eq_ignore_ascii_case(&n.aumid) || win.exe.eq_ignore_ascii_case(&n.aumid)) {
+            return true;
+        }
+        let sender = self.sender(n);
+        !win.exe.is_empty() && self.identity_exe(&sender).or_else(|| self.identity_exe(&n.aumid)).is_some_and(|exe| win.exe.eq_ignore_ascii_case(exe))
+    }
+    pub fn acknowledge_active_notes(&mut self) {
+        self.seen_notes.retain(|id| self.notes.iter().any(|n| n.id == *id));
+        let ids: Vec<_> = self.notes.iter().filter(|n| self.note_matches_active(n)).map(|n| n.id).collect();
+        self.seen_notes.extend(ids);
     }
     pub fn remember_balloon(&mut self, mut note: os::notify::Note, icon: os::tray::Icon) -> os::notify::Note {
         while self.notes.iter().any(|n| n.id == self.next_balloon_id) {
@@ -1048,7 +1221,7 @@ impl State {
             }
         }
         self.notes.insert(0, note.clone());
-        self.acknowledge_zalo_notes();
+        self.acknowledge_active_notes();
         note
     }
     pub fn balloon_target(&self, id: u32) -> Option<os::tray::Icon> {
@@ -1058,9 +1231,6 @@ impl State {
     pub fn with_balloon_notes(&self, mut windows: Vec<os::notify::Note>) -> Vec<os::notify::Note> {
         windows.extend(self.balloon_notes.iter().map(|(n, _)| n.clone()));
         windows
-    }
-    fn zalo_has_notification(&self) -> bool {
-        !self.zalo_active() && self.notes.iter().any(|n| !self.zalo_seen.contains(&n.id) && !self.cfg.alerts.muted.contains(&n.aumid) && self.is_zalo_note(n))
     }
     /// Whether a window or text belongs to Zalo.
     pub fn is_zalo_name(&self, s: &str) -> bool {
@@ -1183,7 +1353,7 @@ mod tests {
         assert!(st.alert(&pinned));
         assert!(!st.alert(&task("chrome", &[8])));
         st.active = 7;
-        st.acknowledge_zalo_notes();
+        st.acknowledge_active_notes();
         assert!(!st.alert(&pinned));
         st.active = 8;
         assert!(!st.alert(&pinned));
@@ -1191,13 +1361,48 @@ mod tests {
         next.id = 2;
         st.notes.push(next);
         assert!(st.alert(&pinned));
+        assert_eq!(st.task_notice(&pinned), AppNotice::Count(1));
         st.cfg.alerts.muted.push("com.vng.zalo".into());
         assert!(!st.alert(&pinned));
         st.cfg.alerts.muted.clear();
         st.notes.clear();
-        st.acknowledge_zalo_notes();
+        st.acknowledge_active_notes();
         assert!(!st.alert(&pinned));
-        assert!(st.zalo_seen.is_empty());
+        assert!(st.seen_notes.is_empty());
+    }
+
+    #[test]
+    fn app_notices_count_unread_notes_windows_badges_and_folders() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En, accent: None });
+        let win = |hwnd, title: &str, aumid: &str, exe: &str| os::wins::Win { hwnd, title: title.into(), aumid: aumid.into(), exe: exe.into(), pid: 1, minimized: false, monitor: 1 };
+        st.wins.push(win(10, "Telegram", "Telegram.Desktop", r"C:\Apps\Telegram\Telegram.exe"));
+        st.wins.push(win(20, "Discord", "com.squirrel.Discord.Discord", r"C:\Apps\Discord\Discord.exe"));
+        st.owner.insert(10, "Telegram.Desktop".into());
+        st.owner.insert(20, "com.squirrel.Discord.Discord".into());
+        let tg = Task { id: "Telegram.Desktop".into(), windows: vec![10], pinned: true };
+        let dc = Task { id: "com.squirrel.Discord.Discord".into(), windows: vec![20], pinned: true };
+        st.tasks = vec![tg.clone(), dc.clone()];
+        let note = |id, app: &str, aumid: &str| os::notify::Note { id, app: app.into(), aumid: aumid.into(), title: "Ping".into(), body: "Hi".into(), at: id as i64, face: None, link: None };
+        st.notes = vec![note(1, "Telegram", "Telegram.Desktop"), note(2, "Telegram", r"C:\Apps\Telegram\Telegram.exe"), note(3, "Discord", "com.squirrel.Discord.Discord")];
+        assert_eq!(st.task_notice(&tg), AppNotice::Count(2));
+        assert_eq!(st.task_notice(&dc), AppNotice::Count(1));
+        assert_eq!(AppNotice::Count(105).label().as_deref(), Some("99+"));
+        // Focusing Telegram clears Telegram's toast count without clearing Discord's.
+        st.active = 10;
+        st.acknowledge_active_notes();
+        assert_eq!(st.task_notice(&tg), AppNotice::None);
+        assert_eq!(st.task_notice(&dc), AppNotice::Count(1));
+        // Windows native numeric badge overrides a smaller toast count and survives focus.
+        st.app_badges = vec![os::notify::AppBadge { aumid: "com.squirrel.Discord.Discord".into(), value: smooth_core::toast::BadgeValue::Count(5) }];
+        assert_eq!(st.task_notice(&dc), AppNotice::Count(5));
+        // A flashing window without counts falls back to a dot alert.
+        st.attention.insert(10);
+        assert_eq!(st.task_notice(&tg), AppNotice::Dot);
+        // Folders combine member counts across the monitor.
+        st.cfg.bar.grouping.folders.insert(tg.id.clone(), "Chat".into());
+        st.cfg.bar.grouping.folders.insert(dc.id.clone(), "Chat".into());
+        let folder = Task { id: "folder:Chat".into(), windows: vec![10, 20], pinned: true };
+        assert_eq!(st.task_notice_on(&folder, 1), AppNotice::Count(5));
     }
 
     #[test]

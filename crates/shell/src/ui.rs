@@ -147,6 +147,8 @@ pub enum Drawn {
     /// Name to take a letter from while there is no icon.
     Letter(String),
     Dot(Color),
+    /// High-visibility notification badge: `Some("3")` / `Some("99+")` for a count, `None` for an alert dot.
+    Notice(Option<String>),
     Chevron(bool),
     /// The mark of Start.
     Mark,
@@ -168,6 +170,7 @@ impl PartialEq for Drawn {
             (Drawn::Badged(a, x, c, i), Drawn::Badged(b, y, d, j)) => Rc::ptr_eq(a, b) && x == y && c == d && i == j,
             (Drawn::Folder(a), Drawn::Folder(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Rc::ptr_eq(x, y)),
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
+            (Drawn::Notice(a), Drawn::Notice(b)) => a == b,
             (Drawn::Chevron(a), Drawn::Chevron(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) => true,
             (Drawn::Glyph(a, s, c), Drawn::Glyph(b, t, d)) => a == b && s == t && c == d,
@@ -452,6 +455,35 @@ pub fn letter(p: &Painter, c: &Palette, name: &str, r: Rect) {
     p.text(&l, r, Ui::style(r.h * 0.5, 600, c.dim, Align::Center));
 }
 
+/// Margin around a notification badge so its shadow and border are never clipped by its layer.
+pub const NOTICE_PAD: f32 = 2.0;
+
+/// Top-right notification badge bounds around `icon`, including `NOTICE_PAD` on every side.
+pub fn notice_rect(icon: Rect, label: Option<&str>) -> Rect {
+    let (w, h, over_x, over_y) = match label {
+        Some(text) => {
+            let h = (icon.h * 0.62).clamp(14.0, 18.0).round();
+            let chars = text.chars().count();
+            let w = match chars {
+                0..=1 => h,
+                2 => (h * 1.38).round(),
+                _ => (h * 1.75).round(),
+            };
+            let over_x = if chars > 1 { (h * 0.30).round() } else { (h * 0.26).round() };
+            let over_y = (h * 0.28).round();
+            (w, h, over_x, over_y)
+        }
+        None => {
+            let d = (icon.h * 0.44).clamp(11.0, 14.0).round();
+            let over = (d * 0.26).round();
+            (d, d, over, over)
+        }
+    };
+    let pill_x = (icon.right() + over_x - w).round();
+    let pill_y = (icon.y - over_y).round();
+    rect(pill_x - NOTICE_PAD, pill_y - NOTICE_PAD, w + 2.0 * NOTICE_PAD, h + 2.0 * NOTICE_PAD)
+}
+
 pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
     match d {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
@@ -479,6 +511,30 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
         }
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
+        Drawn::Notice(label) => {
+            let pill = r.inset(NOTICE_PAD, NOTICE_PAD);
+            if pill.w <= 0.0 || pill.h <= 0.0 {
+                return;
+            }
+            let radius = pill.h / 2.0;
+            // Soft shadow lifts the badge off both bright and dark app icons.
+            p.fill(pill.offset(0.0, 1.0).inset(-0.5, -0.5), radius + 0.5, Color::BLACK.alpha(0.38));
+            // Vivid notification red vertical gradient keeps contrast high on dark and light glass.
+            let top = smooth_core::color::rgb(0xff3b30);
+            let bottom = smooth_core::color::rgb(0xd91924);
+            p.fill_gradient(pill.inset(0.5, 0.5), (radius - 0.5).max(0.0), &[(0.0, top), (1.0, bottom)], false);
+            // Crisp outer ring separates the badge from red/dark icons and glass.
+            let ring = if c.dark { Color::WHITE.alpha(0.94) } else { Color::WHITE };
+            p.stroke(pill, radius, 1.25, ring);
+            if let Some(text) = label {
+                let size = match text.chars().count() {
+                    0..=1 => pill.h * 0.64,
+                    2 => pill.h * 0.58,
+                    _ => pill.h * 0.52,
+                };
+                p.text(text, pill.inset(1.0, 0.0), Ui::style(size, 700, Color::WHITE, Align::Center));
+            }
+        }
         Drawn::Chevron(up) => p.icon(if *up { g::UP } else { g::DOWN }, r, 12.0, c.text),
         Drawn::Glyph(glyph, size, color) => p.icon(*glyph, r, *size, *color),
         Drawn::Text(text, style) => p.text(text, r, *style),
@@ -543,5 +599,21 @@ mod motion_tests {
         let Drawn::Group(parts) = artwork(r) else { unreachable!() };
         assert_eq!(parts[0].0, rect(0.0, 0.0, 90.0, 16.0));
         assert_eq!(parts[1].0, rect(0.0, 16.0, 90.0, 18.0));
+    }
+
+    #[test]
+    fn notice_badge_grows_with_digits_and_keeps_padding() {
+        let icon = rect(8.0, 6.0, 26.0, 26.0);
+        let dot = notice_rect(icon, None).inset(NOTICE_PAD, NOTICE_PAD);
+        let one = notice_rect(icon, Some("3")).inset(NOTICE_PAD, NOTICE_PAD);
+        let two = notice_rect(icon, Some("12")).inset(NOTICE_PAD, NOTICE_PAD);
+        let many = notice_rect(icon, Some("99+")).inset(NOTICE_PAD, NOTICE_PAD);
+        assert_eq!(dot.w, dot.h);
+        assert_eq!(one.w, one.h);
+        assert!(dot.h < one.h);
+        assert!(two.w > one.w && many.w > two.w);
+        assert_eq!(one.h, two.h);
+        assert_eq!(two.h, many.h);
+        assert!(one.right() > icon.right() && one.y < icon.y);
     }
 }
